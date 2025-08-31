@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>RGB 3D Plotter — Single File</title>
+<script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+<style>
+  :root { --bg:#0b0f14; --panel:#121821; --text:#e6eef8; --muted:#8aa0b6; --accent:#4aa8ff; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Arial;}
+  .app { max-width: 1100px; margin: 24px auto; padding: 16px; }
+  h1 { margin: 0 0 12px 0; font-size: 20px; }
+  .row { display: grid; gap: 16px; grid-template-columns: 1fr; }
+  .card { background: var(--panel); border: 1px solid #1d2633; border-radius: 12px; padding: 12px; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input[type="file"], input[type="url"], button { font: inherit; }
+  input[type="url"] { width: 360px; max-width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid #243042; background:#0e141d; color:var(--text); }
+  .dropzone { border: 1.5px dashed #2b3a52; border-radius: 10px; padding: 10px; text-align: center; color: var(--muted); }
+  .dropzone.drag { border-color: var(--accent); color: var(--text); }
+  label { font-size: 14px; color: var(--muted); }
+  input[type="range"] { width: 180px; }
+  .grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  @media (min-width: 960px) { .row { grid-template-columns: 360px 1fr; } .grid { grid-template-columns: 1fr 1fr; } }
+  .preview { width: 100%; border-radius: 8px; background: #0e141d; display: block; max-height: 360px; object-fit: contain; }
+  .hint { font-size: 13px; color: var(--muted); margin-top: 6px; line-height: 1.35; }
+  .stat { font-size: 13px; color: var(--muted); }
+  button { background: var(--accent); color: #05101a; border: 0; padding: 8px 12px; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>RGB 3D Plotter</h1>
+  <div class="row">
+    <div class="card">
+      <div class="controls">
+        <input id="fileInput" type="file" accept="image/*">
+        <button id="analyzeBtn" disabled>Analyze</button>
+      </div>
+
+      <div class="controls">
+        <input id="urlInput" type="url" placeholder="Optional: image URL (CORS must allow pixel reads)">
+        <button id="loadUrlBtn">Load URL</button>
+      </div>
+
+      <div id="dropzone" class="dropzone">Drag & drop an image here, or press Ctrl/Cmd+V to paste one</div>
+
+      <div class="controls" style="margin-top:8px">
+        <label for="sampleRate">Sampling stride</label>
+        <input id="sampleRate" type="range" min="1" max="16" value="6">
+        <span id="sampleRateVal" class="stat">6 px</span>
+        <label for="maxPoints">Max points</label>
+        <input id="maxPoints" type="range" min="1000" max="200000" step="1000" value="50000">
+        <span id="maxPointsVal" class="stat">50,000</span>
+      </div>
+
+      <img id="preview" class="preview" alt="Preview will appear here">
+      <div class="hint">Local uploads never leave your device. URL loads require CORS for pixel analysis.</div>
+      <div id="meta" class="hint"></div>
+
+      <canvas id="canvas" style="display:none"></canvas>
+    </div>
+    <div class="card"><div id="plot3d" style="width:100%;height:520px"></div></div>
+  </div>
+
+  <div class="grid" style="margin-top:16px">
+    <div class="card"><div id="histR" style="width:100%;height:320px"></div></div>
+    <div class="card"><div id="histG" style="width:100%;height:320px"></div></div>
+    <div class="card"><div id="histB" style="width:100%;height:320px"></div></div>
+    <div class="card"><div id="histAll" style="width:100%;height:320px"></div></div>
+  </div>
+</div>
+
+<script>
+const fileInput = document.getElementById('fileInput');
+const analyzeBtn = document.getElementById('analyzeBtn');
+const preview = document.getElementById('preview');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const meta = document.getElementById('meta');
+const sampleRate = document.getElementById('sampleRate');
+const sampleRateVal = document.getElementById('sampleRateVal');
+const maxPoints = document.getElementById('maxPoints');
+const maxPointsVal = document.getElementById('maxPointsVal');
+const dropzone = document.getElementById('dropzone');
+const urlInput = document.getElementById('urlInput');
+const loadUrlBtn = document.getElementById('loadUrlBtn');
+
+sampleRate.addEventListener('input', () => sampleRateVal.textContent = sampleRate.value + ' px');
+maxPoints.addEventListener('input', () => maxPointsVal.textContent = Number(maxPoints.value).toLocaleString());
+
+let imageLoaded = false;
+let currentIsCorsSafe = true; // assume true for local files
+
+function enableAnalyze(src) {
+  preview.src = src;
+  imageLoaded = true;
+  analyzeBtn.disabled = false;
+}
+
+fileInput.addEventListener('change', () => {
+  const file = fileInput.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => { currentIsCorsSafe = true; enableAnalyze(e.target.result); };
+  reader.readAsDataURL(file);
+});
+
+loadUrlBtn.addEventListener('click', () => {
+  const url = urlInput.value.trim();
+  if (!url) return;
+  const img = new Image();
+  img.crossOrigin = 'anonymous'; // try to request CORS-enabled
+  img.onload = () => {
+    // If the server set proper CORS, canvas read will work; we still use the displayed URL as src.
+    currentIsCorsSafe = true; // we’ll verify on read
+    enableAnalyze(url);
+  };
+  img.onerror = () => {
+    alert('Could not load that URL. If it loads but fails analysis later, the host likely blocks CORS for pixel reads.');
+  };
+  img.src = url;
+});
+
+// Drag & drop
+['dragenter','dragover'].forEach(evt =>
+  dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.add('drag'); })
+);
+['dragleave','drop'].forEach(evt =>
+  dropzone.addEventListener(evt, e => { e.preventDefault(); dropzone.classList.remove('drag'); })
+);
+dropzone.addEventListener('drop', e => {
+  const file = e.dataTransfer.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => { currentIsCorsSafe = true; enableAnalyze(ev.target.result); };
+  reader.readAsDataURL(file);
+});
+
+// Paste from clipboard (image blobs)
+window.addEventListener('paste', async e => {
+  const items = e.clipboardData?.items || [];
+  for (const it of items) {
+    if (it.type.startsWith('image/')) {
+      const file = it.getAsFile();
+      const reader = new FileReader();
+      reader.onload = ev => { currentIsCorsSafe = true; enableAnalyze(ev.target.result); };
+      reader.readAsDataURL(file);
+      return;
+    }
+  }
+});
+
+analyzeBtn.addEventListener('click', () => {
+  if (!imageLoaded) return;
+
+  const img = new Image();
+  // If preview is a remote URL, try CORS-friendly read.
+  if (/^https?:/.test(preview.src)) img.crossOrigin = 'anonymous';
+
+  img.onload = () => {
+    // Draw to canvas at capped size for perf
+    const maxCanvasSize = 1600;
+    let w = img.naturalWidth, h = img.naturalHeight;
+    const scale = Math.min(1, maxCanvasSize / Math.max(w, h));
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+    canvas.width = w; canvas.height = h;
+    ctx.clearRect(0,0,w,h);
+    ctx.drawImage(img, 0, 0, w, h);
+
+    let data;
+    try {
+      data = ctx.getImageData(0,0,w,h).data;
+    } catch (err) {
+      currentIsCorsSafe = false;
+      alert('Pixel reading blocked by CORS. Use local upload/drag/paste, or host the image on the same site/repo.');
+      return;
+    }
+
+    const stride = parseInt(sampleRate.value, 10);
+    const cap = parseInt(maxPoints.value, 10);
+
+    const R = [], G = [], B = [], colors = [];
+    let count = 0;
+    for (let y = 0; y < h; y += stride) {
+      for (let x = 0; x < w; x += stride) {
+        const i = (y * w + x) * 4;
+        const r = data[i], g = data[i+1], b = data[i+2], a = data[i+3];
+        if (a === 0) continue;
+        R.push(r); G.push(g); B.push(b);
+        colors.push(`rgb(${r},${g},${b})`);
+        if (++count >= cap) break;
+      }
+      if (count >= cap) break;
+    }
+
+    meta.textContent = `Analyzed ${count.toLocaleString()} px from ${img.naturalWidth}×${img.naturalHeight} (scaled ${w}×${h}).`;
+
+    plot3D(R, G, B, colors);
+    plotHists(R, G, B);
+  };
+  img.src = preview.src;
+});
+
+function plot3D(R, G, B, colors) {
+  Plotly.newPlot('plot3d', [{
+    x:R, y:G, z:B, mode:'markers', type:'scatter3d',
+    marker:{ size:2, opacity:0.8, color:colors }
+  }], {
+    paper_bgcolor:'#0b0f14', plot_bgcolor:'#0b0f14',
+    scene:{
+      xaxis:{ title:'R', range:[0,255], backgroundcolor:'#0e141d', gridcolor:'#223048', zerolinecolor:'#223048', color:'#8aa0b6' },
+      yaxis:{ title:'G', range:[0,255], backgroundcolor:'#0e141d', gridcolor:'#223048', zerolinecolor:'#223048', color:'#8aa0b6' },
+      zaxis:{ title:'B', range:[0,255], backgroundcolor:'#0e141d', gridcolor:'#223048', zerolinecolor:'#223048', color:'#8aa0b6' },
+      camera:{ eye:{x:1.4,y:1.4,z:1.2} }
+    },
+    margin:{l:0,r:0,t:8,b:0}, showlegend:false
+  }, { displaylogo:false, responsive:true });
+}
+
+function plotHists(R,G,B){
+  const bins = 32;
+  const make = (x,name) => ({ x, type:'histogram', nbinsx:bins, name });
+  const layout = ttl => ({
+    paper_bgcolor:'#0b0f14', plot_bgcolor:'#0b0f14',
+    margin:{l:40,r:10,t:26,b:40},
+    xaxis:{ title:'0–255', color:'#8aa0b6', gridcolor:'#223048' },
+    yaxis:{ title:'Count', color:'#8aa0b6', gridcolor:'#223048' },
+    font:{ color:'#e6eef8' }, title:{ text:ttl }
+  });
+  Plotly.newPlot('histR',[make(R,'R')],layout('R channel'),{displaylogo:false,responsive:true});
+  Plotly.newPlot('histG',[make(G,'G')],layout('G channel'),{displaylogo:false,responsive:true});
+  Plotly.newPlot('histB',[make(B,'B')],layout('B channel'),{displaylogo:false,responsive:true});
+  Plotly.newPlot('histAll',[make(R,'R'),make(G,'G'),make(B,'B')],{...layout('R G B together'), barmode:'overlay', opacity:0.75},{displaylogo:false,responsive:true});
+}
+</script>
+</body>
+</html>
